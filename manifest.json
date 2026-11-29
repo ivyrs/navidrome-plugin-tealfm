@@ -1,0 +1,86 @@
+{
+  "name": "teal.fm Scrobbler",
+  "author": "ivy forever",
+  "version": "0.1.0",
+  "description": "Records your plays to teal.fm by writing fm.teal.feed.play records to your AT Protocol repository.",
+  "permissions": {
+    "users": {
+      "reason": "Receive scrobble events for the Navidrome users assigned to this plugin"
+    },
+    "http": {
+      "reason": "Resolve your AT Protocol identity and write play records to your PDS, which can be any host",
+      "requiredHosts": ["*"]
+    },
+    "kvstore": {
+      "reason": "Cache AT Protocol login sessions so a login is not needed for every scrobble",
+      "maxSize": "256KB"
+    }
+  },
+  "config": {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "users": {
+          "type": "array",
+          "title": "Accounts",
+          "description": "Map each Navidrome user to the AT Protocol account their plays are written to.",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "username": {
+                "type": "string",
+                "title": "Navidrome username",
+                "minLength": 1
+              },
+              "identifier": {
+                "type": "string",
+                "title": "Handle or DID",
+                "description": "For example alice.bsky.social or did:plc:abc123",
+                "minLength": 1
+              },
+              "appPassword": {
+                "type": "string",
+                "title": "App password",
+                "description": "Create one in your account's Privacy and Security settings. Never use your main password.",
+                "minLength": 1
+              },
+              "pds": {
+                "type": "string",
+                "title": "PDS URL (optional)",
+                "description": "Only needed to skip automatic PDS discovery, e.g. https://pds.example.com"
+              }
+            },
+            "required": ["username", "identifier", "appPassword"]
+          }
+        }
+      },
+      "required": ["users"]
+    },
+    "uiSchema": {
+      "type": "VerticalLayout",
+      "elements": [
+        {
+          "type": "Control",
+          "scope": "#/properties/users",
+          "options": {
+            "elementLabelProp": "username",
+            "detail": {
+              "type": "VerticalLayout",
+              "elements": [
+                { "type": "Control", "scope": "#/properties/username" },
+                { "type": "Control", "scope": "#/properties/identifier" },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/appPassword",
+                  "options": { "format": "password" }
+                },
+                { "type": "Control", "scope": "#/properties/pds" }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "navidrome-teal"
+version = "0.1.0"
+edition = "2021"
+description = "Navidrome scrobbler plugin that records plays to teal.fm (AT Protocol)"
+# Links against the GPL-3.0 Navidrome plugin development kit.
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The PDK is not published to crates.io; Cargo finds `nd-pdk` inside the repo.
+nd-pdk = { git = "https://github.com/navidrome/navidrome", rev = "a62d74d0726bbc066be1a5dc2f7a1fda4f2d003b" }
+extism-pdk = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
