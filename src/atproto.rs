@@ -16,15 +16,28 @@ const PLC_DIRECTORY: &str = "https://plc.directory";
 /// is rate limited per account).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Session {
-    /// The config this session was created for. If either changes, the
+    /// The config this session was created for. If any of these change, the
     /// session is stale.
     identifier: String,
     pds_override: Option<String>,
+    #[serde(default)]
+    password_hash: Option<u64>,
 
     pds: String,
     did: String,
     access_jwt: String,
     refresh_jwt: String,
+}
+
+/// Stable FNV-1a 64-bit fingerprint so changing `appPassword` invalidates
+/// the cached session without storing the raw password in kvstore.
+fn password_hash(secret: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in secret.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// The fields we read from createSession / refreshSession responses.
@@ -91,6 +104,16 @@ impl ApiError {
             ApiError::Transport(_) => false,
         }
     }
+
+    /// After a PDS migration, the old PDS returns `AccountDeactivated` (401).
+    /// Refreshing against the old PDS can keep returning a token bound to the
+    /// deactivated repo, so force a fresh login + DID/PDS re-resolution.
+    fn is_account_deactivated(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Status { error, .. } if error.as_deref() == Some("AccountDeactivated")
+        )
+    }
 }
 
 pub struct Client<'a, H: Host> {
@@ -118,6 +141,11 @@ impl<'a, H: Host> Client<'a, H> {
 
         match self.put_record(&session, rkey, record) {
             Ok(()) => Ok(()),
+            Err(e) if e.is_account_deactivated() => {
+                let session = self.login(user, &key)?;
+                self.put_record(&session, rkey, record)
+                    .map_err(|e| e.into_failure("putRecord", false))
+            }
             Err(e) if e.is_token_problem() => {
                 // Refresh tokens rotate, so a concurrent scrobble may have
                 // already used ours; falling back to a fresh login covers that.
@@ -136,7 +164,8 @@ impl<'a, H: Host> Client<'a, H> {
 
     fn load_session(&self, key: &str, user: &UserConfig) -> Option<Session> {
         let s: Session = serde_json::from_slice(&self.host.kv_get(key)?).ok()?;
-        (s.identifier == user.identifier && s.pds_override == user.pds).then_some(s)
+        let pw_matches = s.password_hash == Some(password_hash(&user.app_password));
+        (s.identifier == user.identifier && s.pds_override == user.pds && pw_matches).then_some(s)
     }
 
     fn save_session(&self, key: &str, session: &Session) {
@@ -164,6 +193,7 @@ impl<'a, H: Host> Client<'a, H> {
         let session = Session {
             identifier: user.identifier.clone(),
             pds_override: user.pds.clone(),
+            password_hash: Some(password_hash(&user.app_password)),
             pds,
             did: s.did,
             access_jwt: s.access_jwt,
@@ -531,6 +561,83 @@ mod tests {
         assert!(urls[6].contains("resolveHandle"));
         assert!(urls[8].ends_with("createSession"));
         assert!(urls[9].ends_with("putRecord"));
+    }
+
+    #[test]
+    fn account_deactivated_skips_refresh_and_rediscovers_pds() {
+        let f = Fake::default();
+        f.reply(200, r#"{"did":"did:plc:abc"}"#)
+            .reply(200, DID_DOC)
+            .reply(200, SESSION)
+            .reply(200, "{}");
+        let c = Client::new(&f);
+        c.put_play(&user(), "k1", &record()).unwrap();
+
+        let moved_doc = r##"{"id":"did:plc:abc","service":[
+        {"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://new-pds.example.com/"}]}"##;
+        f.reply(401, r#"{"error":"AccountDeactivated","message":"Account is deactivated"}"#)
+            .reply(200, r#"{"did":"did:plc:abc"}"#)
+            .reply(200, moved_doc)
+            .reply(200, r#"{"did":"did:plc:abc","accessJwt":"A2","refreshJwt":"R2"}"#)
+            .reply(200, "{}");
+        c.put_play(&user(), "k2", &record()).unwrap();
+
+        assert_eq!(
+            &f.urls()[4..],
+            [
+                "POST https://pds.example.com/xrpc/com.atproto.repo.putRecord",
+                "GET https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=alice.example.com",
+                "GET https://plc.directory/did:plc:abc",
+                "POST https://new-pds.example.com/xrpc/com.atproto.server.createSession",
+                "POST https://new-pds.example.com/xrpc/com.atproto.repo.putRecord",
+            ]
+        );
+        let saved: Session = serde_json::from_slice(&f.kv.borrow()["session:alice"]).unwrap();
+        assert_eq!(saved.pds, "https://new-pds.example.com");
+    }
+
+    #[test]
+    fn changed_password_invalidates_cached_session() {
+        let f = Fake::default();
+        f.reply(200, r#"{"did":"did:plc:abc"}"#)
+            .reply(200, DID_DOC)
+            .reply(200, SESSION)
+            .reply(200, "{}");
+        Client::new(&f).put_play(&user(), "k1", &record()).unwrap();
+
+        let mut rotated = user();
+        rotated.app_password = "new-app-pass".into();
+        f.reply(200, r#"{"did":"did:plc:abc"}"#)
+            .reply(200, DID_DOC)
+            .reply(200, SESSION)
+            .reply(200, "{}");
+        Client::new(&f).put_play(&rotated, "k2", &record()).unwrap();
+
+        assert!(f.urls()[4].contains("resolveHandle"));
+        assert!(f.urls()[6].ends_with("createSession"));
+    }
+
+    #[test]
+    fn legacy_cached_session_without_password_hash_is_invalidated() {
+        let f = Fake::default();
+        let legacy = json!({
+            "identifier": "alice.example.com",
+            "pds_override": null,
+            "pds": "https://old-pds.example.com",
+            "did": "did:plc:abc",
+            "access_jwt": "OLD_A",
+            "refresh_jwt": "OLD_R",
+        });
+        f.kv.borrow_mut().insert("session:alice".into(), serde_json::to_vec(&legacy).unwrap());
+
+        f.reply(200, r#"{"did":"did:plc:abc"}"#)
+            .reply(200, DID_DOC)
+            .reply(200, SESSION)
+            .reply(200, "{}");
+        Client::new(&f).put_play(&user(), "k1", &record()).unwrap();
+
+        assert!(f.urls()[0].contains("resolveHandle"));
+        assert_eq!(f.urls()[2], "POST https://pds.example.com/xrpc/com.atproto.server.createSession");
     }
 
     #[test]
